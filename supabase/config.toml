@@ -1,0 +1,7 @@
+# Supabase CLI & Edge Function configuration for Awaaz
+project_id = "awaaz"
+
+# Disables legacy JWT gateway check so sb_publishable_* keys work;
+# triage-engine/index.ts verifies the project publishable/anon key in code.
+[functions.triage-engine]
+verify_jwt = false
