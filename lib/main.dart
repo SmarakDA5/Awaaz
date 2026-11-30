@@ -321,7 +321,7 @@ class _SectionAccessScreenState extends State<_SectionAccessScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Enter the 6-character key for your society block or ward.',
+                          'Enter the 6-character key for your society block or ward. Enter the key "T3ST3R" for testing purposes',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: colors.inkSecondary,
                             height: 1.4,
