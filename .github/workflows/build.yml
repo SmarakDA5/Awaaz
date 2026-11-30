@@ -1,0 +1,362 @@
+name: Build Awaaz All Platforms
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Locate Flutter project
+        run: |
+          if [ -f "pubspec.yaml" ]; then
+            echo "APP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "awaaz/pubspec.yaml" ]; then
+            echo "APP_DIR=awaaz" >> "$GITHUB_ENV"
+          else
+            echo "pubspec.yaml not found" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare Android permissions & SDK
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android .
+          fi
+          python3 - <<'PY'
+          import pathlib, re
+
+          manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          for perm in ("android.permission.INTERNET", "android.permission.RECORD_AUDIO"):
+              tag = f'<uses-permission android:name="{perm}"/>'
+              if perm not in txt:
+                  txt = re.sub(r"(<manifest\b[^>]*>)", r"\1\n    " + tag, txt, count=1)
+          manifest.write_text(txt, encoding="utf-8")
+
+          for name in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              p = pathlib.Path(name)
+              if p.exists():
+                  g = p.read_text(encoding="utf-8")
+                  g = re.sub(r"\bminSdk\s*=\s*(?:flutter\.minSdkVersion|1\d|2[012])\b", "minSdk = 23", g)
+                  g = re.sub(r"\bminSdkVersion\s+(?:flutter\.minSdkVersion|1\d|2[012])\b", "minSdkVersion 23", g)
+                  p.write_text(g, encoding="utf-8")
+          PY
+
+      - name: Build Android APK
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          flutter pub get
+          flutter build apk --release
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/Awaaz-Android.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/Awaaz-Android.apk
+          archive: false
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Locate Flutter project
+        run: |
+          if [ -f "pubspec.yaml" ]; then
+            echo "APP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "awaaz/pubspec.yaml" ]; then
+            echo "APP_DIR=awaaz" >> "$GITHUB_ENV"
+          else
+            echo "pubspec.yaml not found" >&2
+            exit 1
+          fi
+
+      - name: Install Linux build deps & nFPM packager
+        run: |
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev nfpm
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Linux bundle (.tar.gz, .deb, .rpm, Arch .pkg.tar.zst)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ ! -d "linux" ]; then
+            flutter create --platforms=linux .
+          fi
+          flutter pub get
+          flutter build linux --release
+          mkdir -p dist
+
+          # 1. Universal portable tarball
+          tar -czf dist/Awaaz-Linux-x64.tar.gz -C build/linux/x64/release/bundle .
+
+          # 2. Desktop launcher + nFPM config for deb, rpm, and Arch Linux
+          cat <<'EOF' > awaaz.desktop
+          [Desktop Entry]
+          Name=Awaaz
+          Comment=Multilingual voice-first community issue reporting
+          Exec=/usr/bin/awaaz
+          Terminal=false
+          Type=Application
+          Categories=Utility;
+          EOF
+
+          cat <<'EOF' > nfpm.yaml
+          name: "awaaz"
+          arch: "amd64"
+          platform: "linux"
+          version: "1.0.0"
+          section: "utils"
+          priority: "optional"
+          maintainer: "Awaaz"
+          description: "Minimal multilingual voice-first community issue reporting app"
+          contents:
+            - src: build/linux/x64/release/bundle/
+              dst: /opt/awaaz
+              type: tree
+            - src: /opt/awaaz/awaaz
+              dst: /usr/bin/awaaz
+              type: symlink
+            - src: awaaz.desktop
+              dst: /usr/share/applications/awaaz.desktop
+          EOF
+
+          nfpm package --config nfpm.yaml --packager deb --target dist/awaaz_1.0.0_amd64.deb
+          nfpm package --config nfpm.yaml --packager rpm --target dist/awaaz-1.0.0-1.x86_64.rpm
+          nfpm package --config nfpm.yaml --packager archlinux --target dist/awaaz-1.0.0-1-x86_64.pkg.tar.zst
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/Awaaz-Linux-x64.tar.gz
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/awaaz_1.0.0_amd64.deb
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/awaaz-1.0.0-1.x86_64.rpm
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/awaaz-1.0.0-1-x86_64.pkg.tar.zst
+          archive: false
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Locate Flutter project
+        shell: pwsh
+        run: |
+          if (Test-Path "pubspec.yaml") {
+            "APP_DIR=." | Out-File -FilePath $env:GITHUB_ENV -Append
+          } elseif (Test-Path "awaaz/pubspec.yaml") {
+            "APP_DIR=awaaz" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            Write-Error "pubspec.yaml not found"
+            exit 1
+          }
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Windows portable ZIP & Setup EXE
+        shell: pwsh
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if (!(Test-Path "windows")) {
+            flutter create --platforms=windows .
+          }
+          flutter pub get
+          flutter build windows --release
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 1. Portable ZIP
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "dist\Awaaz-Windows-Portable.zip" -Force
+
+          # 2. Setup EXE via Inno Setup
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          @'
+          [Setup]
+          AppName=Awaaz
+          AppVersion=1.0.0
+          DefaultDirName={autopf}\Awaaz
+          DefaultGroupName=Awaaz
+          OutputDir=dist
+          OutputBaseFilename=Awaaz-Windows-Setup
+          Compression=lzma
+          SolidCompression=yes
+          PrivilegesRequired=lowest
+
+          [Files]
+          Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\Awaaz"; Filename: "{app}\awaaz.exe"
+          Name: "{autodesktop}\Awaaz"; Filename: "{app}\awaaz.exe"
+          '@ | Set-Content -Path setup.iss -Encoding UTF8
+
+          & $iscc /Q setup.iss
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/Awaaz-Windows-Portable.zip
+          archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/Awaaz-Windows-Setup.exe
+          archive: false
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Locate Flutter project
+        run: |
+          if [ -f "pubspec.yaml" ]; then
+            echo "APP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "awaaz/pubspec.yaml" ]; then
+            echo "APP_DIR=awaaz" >> "$GITHUB_ENV"
+          else
+            echo "pubspec.yaml not found" >&2
+            exit 1
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare macOS entitlements & mic permission
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ ! -d "macos" ]; then
+            flutter create --platforms=macos .
+          fi
+          python3 - <<'PY'
+          import pathlib
+
+          ent_keys = [
+              ("com.apple.security.network.client", "\t<key>com.apple.security.network.client</key>\n\t<true/>\n"),
+              ("com.apple.security.device.audio-input", "\t<key>com.apple.security.device.audio-input</key>\n\t<true/>\n"),
+          ]
+          for fn in ("macos/Runner/Release.entitlements", "macos/Runner/DebugProfile.entitlements"):
+              p = pathlib.Path(fn)
+              if p.exists():
+                  t = p.read_text(encoding="utf-8")
+                  for k, block in ent_keys:
+                      if k not in t:
+                          t = t.replace("</dict>", block + "</dict>", 1)
+                  p.write_text(t, encoding="utf-8")
+
+          plist = pathlib.Path("macos/Runner/Info.plist")
+          if plist.exists():
+              t = plist.read_text(encoding="utf-8")
+              if "NSMicrophoneUsageDescription" not in t:
+                  block = "\t<key>NSMicrophoneUsageDescription</key>\n\t<string>Awaaz uses the microphone to record voice complaints.</string>\n"
+                  t = t.replace("</dict>", block + "</dict>", 1)
+                  plist.write_text(t, encoding="utf-8")
+          PY
+
+      - name: Build macOS DMG
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          flutter pub get
+          flutter build macos --release
+          mkdir -p dist
+          APP_PATH=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          hdiutil create -volname "Awaaz" -srcfolder "$APP_PATH" -ov -format UDZO dist/Awaaz-macOS.dmg
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/Awaaz-macOS.dmg
+          archive: false
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Locate Flutter project
+        run: |
+          if [ -f "pubspec.yaml" ]; then
+            echo "APP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "awaaz/pubspec.yaml" ]; then
+            echo "APP_DIR=awaaz" >> "$GITHUB_ENV"
+          else
+            echo "pubspec.yaml not found" >&2
+            exit 1
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare iOS mic permission & build unsigned IPA
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          if [ ! -d "ios" ]; then
+            flutter create --platforms=ios .
+          fi
+          python3 - <<'PY'
+          import pathlib
+
+          plist = pathlib.Path("ios/Runner/Info.plist")
+          if plist.exists():
+              t = plist.read_text(encoding="utf-8")
+              if "NSMicrophoneUsageDescription" not in t:
+                  block = "\t<key>NSMicrophoneUsageDescription</key>\n\t<string>Awaaz uses the microphone to record voice complaints.</string>\n"
+                  t = t.replace("</dict>", block + "</dict>", 1)
+                  plist.write_text(t, encoding="utf-8")
+          PY
+
+          flutter pub get
+          flutter build ios --release --no-codesign
+          mkdir -p dist build/ios/ipa-staging/Payload
+          cp -r build/ios/iphoneos/Runner.app build/ios/ipa-staging/Payload/
+          cd build/ios/ipa-staging
+          zip -qr ../../../dist/Awaaz-iOS-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APP_DIR }}/dist/Awaaz-iOS-unsigned.ipa
+          archive: false
